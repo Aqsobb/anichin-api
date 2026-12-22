@@ -64,6 +64,22 @@ if cf_session is not None:
 CACHE: dict = {}
 CACHE_TTL = 300
 
+# Marker halaman challenge Cloudflare — kalau ketemu, dianggap BUKAN konten asli
+CHALLENGE_MARKERS = [
+    "Just a moment...",
+    "Checking your browser",
+    "challenges.cloudflare.com",
+    "__cf_chl",
+    "cf-chl-",
+    "Attention Required! | Cloudflare",
+    "cf-browser-verification",
+]
+
+
+def _looks_like_challenge(html: str) -> bool:
+    head = html[:4000]
+    return any(m in head for m in CHALLENGE_MARKERS)
+
 # --- Headless browser singleton (lazy start, reuse lintas request) ---
 _pw = None
 _browser = None
@@ -135,8 +151,12 @@ def fetch_html(url: str, params: Optional[dict] = None, ttl: int = CACHE_TTL) ->
             else:
                 r = session.get(url, params=params, timeout=15)
             if r.status_code == 200:
-                CACHE[key] = (now, r.text)
-                return r.text
+                if not _looks_like_challenge(r.text):
+                    CACHE[key] = (now, r.text)
+                    return r.text
+                # 200 tapi isi halaman challenge — tier 1 gak akan nembus JS challenge
+                last_err = "200 tapi halaman challenge Cloudflare"
+                break
             if r.status_code in (403, 503, 429):
                 last_err = f"HTTP {r.status_code}"
                 time.sleep(0.5 * (attempt + 1))
@@ -148,14 +168,17 @@ def fetch_html(url: str, params: Optional[dict] = None, ttl: int = CACHE_TTL) ->
 
     # Tier 2: headless browser (kalau tersedia)
     if HAS_PLAYWRIGHT:
-        try:
-            html = _fetch_via_browser(url, params)
-            if html and len(html) > 500:
-                CACHE[key] = (now, html)
-                return html
-            last_err = "browser renderreturned HTML kosong"
-        except Exception as e:
-            last_err = f"browser: {e}"
+        for attempt in range(2):
+            try:
+                html = _fetch_via_browser(url, params)
+                if html and len(html) > 500 and not _looks_like_challenge(html):
+                    CACHE[key] = (now, html)
+                    return html
+                last_err = "browser: masih challenge / HTML kosong"
+                time.sleep(1.0)
+            except Exception as e:
+                last_err = f"browser: {e}"
+                break
 
     raise HTTPException(status_code=502, detail=f"Gagal ambil data dari anichin.moe: {last_err}")
 
@@ -273,6 +296,19 @@ async def root():
             "series_detail": "/series/{slug}",
             "anime_detail": "/anime/{slug}",
         },
+    }
+
+
+@app.get("/debug-html")
+async def debug_html(url: str = BASE + "/"):
+    html = await run_in_threadpool(fetch_html, url)
+    return {
+        "len": len(html),
+        "challenge": _looks_like_challenge(html),
+        "articles": html.count('<article class="bs"'),
+        "has_cffi": HAS_CFFI,
+        "has_playwright": HAS_PLAYWRIGHT,
+        "snippet": html[:300],
     }
 
 
