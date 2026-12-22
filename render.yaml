@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: anichin-api
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /
+    autoDeploy: true
