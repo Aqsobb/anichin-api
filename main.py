@@ -23,10 +23,10 @@ except ImportError:
     cf_requests = None
 
 try:
-    from playwright.async_api import async_playwright
-    HAS_PLAYWRIGHT = True
+    from patchright.async_api import async_playwright
+    HAS_PATCHRIGHT = True
 except ImportError:
-    HAS_PLAYWRIGHT = False
+    HAS_PATCHRIGHT = False
     async_playwright = None
 
 import requests
@@ -206,7 +206,7 @@ async def fetch_html(url: str, params: Optional[dict] = None, ttl: int = CACHE_T
     last_err = err
 
     # Tier 2: headless browser async (kalau tersedia)
-    if HAS_PLAYWRIGHT:
+    if HAS_PATCHRIGHT:
         for attempt in range(2):
             try:
                 html = await _fetch_via_browser(url, params)
@@ -346,14 +346,14 @@ async def debug_html(url: str = BASE + "/"):
         "challenge": _looks_like_challenge(html),
         "articles": html.count('<article class="bs"'),
         "has_cffi": HAS_CFFI,
-        "has_playwright": HAS_PLAYWRIGHT,
+        "has_playwright": HAS_PATCHRIGHT,
         "snippet": html[:300],
     }
 
 
 @app.get("/debug-browser")
 async def debug_browser(url: str = BASE + "/"):
-    info = {"has_playwright": HAS_PLAYWRIGHT}
+    info = {"has_playwright": HAS_PATCHRIGHT}
     try:
         html = await _fetch_via_browser(url)
         import re as _re
