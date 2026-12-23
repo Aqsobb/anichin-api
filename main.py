@@ -362,7 +362,14 @@ async def debug_browser(url: str = BASE + "/"):
         info["challenge"] = _looks_like_challenge(html)
         info["title"] = m.group(1).strip()[:120] if m else None
         info["articles"] = html.count('<article class="bs"')
-        info["snippet"] = html[:400]
+        # Analisis jenis challenge Cloudflare
+        info["has_turnstile"] = "turnstile" in html.lower()
+        info["has_checkbox"] = "checkbox" in html.lower()
+        info["iframe_count"] = html.count("<iframe")
+        info["challenge_scripts"] = _re.findall(
+            r'src="([^"]*challenges\.cloudflare[^"]*)"', html
+        )[:5]
+        info["snippet"] = html[:1500]
     except Exception as e:
         info["error"] = str(e)
     return info
