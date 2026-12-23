@@ -93,7 +93,12 @@ async def _ensure_browser():
                 _pw = await async_playwright().start()
                 _browser = await _pw.chromium.launch(
                     headless=True,
-                    args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+                    args=[
+                        "--no-sandbox",
+                        "--disable-dev-shm-usage",
+                        "--disable-gpu",
+                        "--disable-blink-features=AutomationControlled",
+                    ],
                 )
     return _browser
 
@@ -106,6 +111,10 @@ async def _fetch_via_browser(url: str, params: Optional[dict] = None) -> str:
         viewport={"width": 1366, "height": 768},
     )
     page = await context.new_page()
+    # Stealth: samarkan flag webdriver biar CF gak langsung nge-block headless
+    await page.add_init_script(
+        "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
+    )
     try:
         full_url = url
         if params:
@@ -326,6 +335,23 @@ async def debug_html(url: str = BASE + "/"):
         "has_playwright": HAS_PLAYWRIGHT,
         "snippet": html[:300],
     }
+
+
+@app.get("/debug-browser")
+async def debug_browser(url: str = BASE + "/"):
+    info = {"has_playwright": HAS_PLAYWRIGHT}
+    try:
+        html = await _fetch_via_browser(url)
+        import re as _re
+        m = _re.search(r"<title>(.*?)</title>", html, _re.DOTALL)
+        info["len"] = len(html)
+        info["challenge"] = _looks_like_challenge(html)
+        info["title"] = m.group(1).strip()[:120] if m else None
+        info["articles"] = html.count('<article class="bs"')
+        info["snippet"] = html[:400]
+    except Exception as e:
+        info["error"] = str(e)
+    return info
 
 
 @app.get("/latest")
