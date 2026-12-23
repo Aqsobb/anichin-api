@@ -23,11 +23,11 @@ except ImportError:
     cf_requests = None
 
 try:
-    from playwright.sync_api import sync_playwright
+    from playwright.async_api import async_playwright
     HAS_PLAYWRIGHT = True
 except ImportError:
     HAS_PLAYWRIGHT = False
-    sync_playwright = None
+    async_playwright = None
 
 import requests
 from fastapi import FastAPI, Query, HTTPException
@@ -79,41 +79,43 @@ def _looks_like_challenge(html: str) -> bool:
     head = html[:4000]
     return any(m in head for m in CHALLENGE_MARKERS)
 
-# --- Headless browser singleton (lazy start, reuse lintas request) ---
+# --- Headless browser singleton (async, lazy start, reuse lintas request) ---
 _pw = None
 _browser = None
 _browser_lock = asyncio.Lock()
 
 
-def _ensure_browser():
+async def _ensure_browser():
     global _pw, _browser
     if _browser is None:
-        _pw = sync_playwright().start()
-        _browser = _pw.chromium.launch(
-            headless=True,
-            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
-        )
+        async with _browser_lock:
+            if _browser is None:
+                _pw = await async_playwright().start()
+                _browser = await _pw.chromium.launch(
+                    headless=True,
+                    args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+                )
     return _browser
 
 
-def _fetch_via_browser(url: str, params: Optional[dict] = None) -> str:
-    """Render halaman pake headless Chromium — nembus JS challenge Cloudflare."""
-    browser = _ensure_browser()
-    context = browser.contexts[0] if browser.contexts else browser.new_context(
+async def _fetch_via_browser(url: str, params: Optional[dict] = None) -> str:
+    """Render halaman pake headless Chromium (async) — nembus JS challenge Cloudflare."""
+    browser = await _ensure_browser()
+    context = browser.contexts[0] if browser.contexts else await browser.new_context(
         user_agent=HEADERS["User-Agent"],
         viewport={"width": 1366, "height": 768},
     )
-    page = context.new_page()
+    page = await context.new_page()
     try:
         full_url = url
         if params:
             from urllib.parse import urlencode
             sep = "&" if "?" in url else "?"
             full_url = url + sep + urlencode(params)
-        page.goto(full_url, timeout=45000, wait_until="load")
+        await page.goto(full_url, timeout=45000, wait_until="load")
         # Tunggu challenge "Just a moment..." kelar (title berubah)
         try:
-            page.wait_for_function(
+            await page.wait_for_function(
                 "() => !document.title.includes('Just a moment') && !document.title.includes('Attention Required')",
                 timeout=25000,
             )
@@ -121,13 +123,13 @@ def _fetch_via_browser(url: str, params: Optional[dict] = None) -> str:
             pass  # kalau timeout, tetap ambil content yang ada
         # Pastikan redirect/render habis challenge kelar
         try:
-            page.wait_for_load_state("networkidle", timeout=10000)
+            await page.wait_for_load_state("networkidle", timeout=10000)
         except Exception:
             pass
-        html = page.content()
+        html = await page.content()
         # Sync cookie cf_clearance ke session requests/curl_cffi biar request
         # berikutnya lewat tanpa render ulang
-        for c in context.cookies():
+        for c in await context.cookies():
             try:
                 session.cookies.set(c["name"], c["value"], domain=c.get("domain", ".anichin.moe"))
                 if cf_session is not None:
@@ -136,19 +138,12 @@ def _fetch_via_browser(url: str, params: Optional[dict] = None) -> str:
                 pass
         return html
     finally:
-        page.close()
+        await page.close()
 
 
-def fetch_html(url: str, params: Optional[dict] = None, ttl: int = CACHE_TTL) -> str:
-    key = url + "|" + str(sorted((params or {}).items()))
-    now = time.time()
-    if key in CACHE:
-        ts, data = CACHE[key]
-        if now - ts < ttl:
-            return data
-
+def _fetch_via_http(url: str, params: Optional[dict] = None):
+    """Tier 1: curl_cffi/requests (sync, jalan di thread pool). Return (html, err)."""
     last_err = None
-    # Tier 1: curl_cffi / requests (cepat)
     for attempt in range(2):
         try:
             if HAS_CFFI and cf_session is not None:
@@ -157,8 +152,7 @@ def fetch_html(url: str, params: Optional[dict] = None, ttl: int = CACHE_TTL) ->
                 r = session.get(url, params=params, timeout=15)
             if r.status_code == 200:
                 if not _looks_like_challenge(r.text):
-                    CACHE[key] = (now, r.text)
-                    return r.text
+                    return r.text, None
                 # 200 tapi isi halaman challenge — tier 1 gak akan nembus JS challenge
                 last_err = "200 tapi halaman challenge Cloudflare"
                 break
@@ -170,17 +164,34 @@ def fetch_html(url: str, params: Optional[dict] = None, ttl: int = CACHE_TTL) ->
         except Exception as e:
             last_err = str(e)
         time.sleep(0.3 * (attempt + 1))
+    return None, last_err
 
-    # Tier 2: headless browser (kalau tersedia)
+
+async def fetch_html(url: str, params: Optional[dict] = None, ttl: int = CACHE_TTL) -> str:
+    key = url + "|" + str(sorted((params or {}).items()))
+    now = time.time()
+    if key in CACHE:
+        ts, data = CACHE[key]
+        if now - ts < ttl:
+            return data
+
+    # Tier 1: HTTP cepet (sync, di thread pool biar gak blok event loop)
+    html, err = await run_in_threadpool(_fetch_via_http, url, params)
+    if html:
+        CACHE[key] = (now, html)
+        return html
+    last_err = err
+
+    # Tier 2: headless browser async (kalau tersedia)
     if HAS_PLAYWRIGHT:
         for attempt in range(2):
             try:
-                html = _fetch_via_browser(url, params)
+                html = await _fetch_via_browser(url, params)
                 if html and len(html) > 500 and not _looks_like_challenge(html):
                     CACHE[key] = (now, html)
                     return html
                 last_err = "browser: masih challenge / HTML kosong"
-                time.sleep(1.0)
+                await asyncio.sleep(1.0)
             except Exception as e:
                 last_err = f"browser: {e}"
                 break
@@ -306,7 +317,7 @@ async def root():
 
 @app.get("/debug-html")
 async def debug_html(url: str = BASE + "/"):
-    html = await run_in_threadpool(fetch_html, url)
+    html = await fetch_html(url)
     return {
         "len": len(html),
         "challenge": _looks_like_challenge(html),
@@ -320,7 +331,7 @@ async def debug_html(url: str = BASE + "/"):
 @app.get("/latest")
 async def latest(page: int = Query(1, ge=1)):
     url = f"{BASE}/" if page == 1 else f"{BASE}/page/{page}/"
-    html = await run_in_threadpool(fetch_html, url)
+    html = await fetch_html(url)
     results = parse_listing(html)
     if not results and page > 1:
         raise HTTPException(404, f"Halaman {page} gak ketemu")
@@ -329,14 +340,14 @@ async def latest(page: int = Query(1, ge=1)):
 
 @app.get("/search")
 async def search(q: str = Query(..., min_length=1)):
-    html = await run_in_threadpool(fetch_html, BASE + "/", {"s": q})
+    html = await fetch_html(BASE + "/", {"s": q})
     results = parse_listing(html)
     return {"query": q, "count": len(results), "results": results}
 
 
 @app.get("/genres")
 async def genres():
-    html = await run_in_threadpool(fetch_html, BASE + "/")
+    html = await fetch_html(BASE + "/")
     slugs = re.findall(r'href="(?:https://anichin\.moe)?/genres/([^"]+)"', html)
     uniq = sorted(set(s.strip("/") for s in slugs))
     return {"count": len(uniq), "genres": uniq}
@@ -347,7 +358,7 @@ async def genre(slug: str, page: int = Query(1, ge=1)):
     url = f"{BASE}/genres/{slug}/"
     if page > 1:
         url += f"page/{page}/"
-    html = await run_in_threadpool(fetch_html, url)
+    html = await fetch_html(url)
     results = parse_listing(html)
     if not results and page > 1:
         raise HTTPException(404, f"Halaman {page} genre '{slug}' gak ketemu")
@@ -367,7 +378,7 @@ async def series(page: int = Query(1, ge=1), type: Optional[str] = None,
         params["order"] = order
     if page > 1:
         url += f"page/{page}/"
-    html = await run_in_threadpool(fetch_html, url, params or None)
+    html = await fetch_html(url, params or None)
     results = parse_listing(html)
     return {"page": page, "count": len(results), "results": results}
 
@@ -375,7 +386,7 @@ async def series(page: int = Query(1, ge=1), type: Optional[str] = None,
 @app.get("/series/{slug}")
 async def series_detail(slug: str):
     slug = slug.strip("/")
-    html = await run_in_threadpool(fetch_html, f"{BASE}/anime/{slug}/")
+    html = await fetch_html(f"{BASE}/anime/{slug}/")
     data = {"slug": slug, "url": f"{BASE}/anime/{slug}/"}
 
     m = re.search(r'<h2><a[^>]*data-jtitle="([^"]+)"[^>]*>', html)
@@ -417,7 +428,7 @@ async def series_detail(slug: str):
 @app.get("/anime/{slug}")
 async def anime(slug: str):
     slug = slug.strip("/")
-    html = await run_in_threadpool(fetch_html, f"{BASE}/{slug}/")
+    html = await fetch_html(f"{BASE}/{slug}/")
     data = parse_anime(html, slug)
     if not data.get("title") and not data.get("servers"):
         raise HTTPException(404, f"Anime '{slug}' gak ketemu")
