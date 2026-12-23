@@ -109,30 +109,44 @@ async def _fetch_via_browser(url: str, params: Optional[dict] = None) -> str:
     context = browser.contexts[0] if browser.contexts else await browser.new_context(
         user_agent=HEADERS["User-Agent"],
         viewport={"width": 1366, "height": 768},
+        locale="en-US",
+        timezone_id="Asia/Makassar",
     )
     page = await context.new_page()
-    # Stealth: samarkan flag webdriver biar CF gak langsung nge-block headless
-    await page.add_init_script(
-        "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
-    )
+    # Stealth: samarkan flag otomasi biar CF gak nge-block headless
+    await page.add_init_script("""
+        Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
+        Object.defineProperty(navigator, 'languages', {get: () => ['en-US', 'en']});
+        Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
+        window.chrome = {runtime: {}};
+        const _gp = WebGLRenderingContext.prototype.getParameter;
+        WebGLRenderingContext.prototype.getParameter = function(p) {
+            if (p === 37445) return 'Intel Inc.';
+            if (p === 37446) return 'Intel Iris OpenGL Engine';
+            return _gp.call(this, p);
+        };
+    """)
     try:
         full_url = url
         if params:
             from urllib.parse import urlencode
             sep = "&" if "?" in url else "?"
             full_url = url + sep + urlencode(params)
-        await page.goto(full_url, timeout=45000, wait_until="load")
-        # Tunggu challenge "Just a moment..." kelar (title berubah)
+        await page.goto(full_url, timeout=60000, wait_until="domcontentloaded")
+        # Polling: tunggu challenge Cloudflare kelar (title berubah). JS challenge
+        # bisa makan beberapa detik + redirect, jadi polling lebih tahan banting
+        # daripada wait_for_function yang bisa keputus pas navigasi.
+        for _ in range(12):
+            try:
+                title = await page.title()
+            except Exception:
+                title = ""
+            if title and "Just a moment" not in title and "Attention Required" not in title:
+                break
+            await asyncio.sleep(3)
+        # Pastikan halaman habis challenge kelar load
         try:
-            await page.wait_for_function(
-                "() => !document.title.includes('Just a moment') && !document.title.includes('Attention Required')",
-                timeout=25000,
-            )
-        except Exception:
-            pass  # kalau timeout, tetap ambil content yang ada
-        # Pastikan redirect/render habis challenge kelar
-        try:
-            await page.wait_for_load_state("networkidle", timeout=10000)
+            await page.wait_for_load_state("networkidle", timeout=15000)
         except Exception:
             pass
         html = await page.content()
