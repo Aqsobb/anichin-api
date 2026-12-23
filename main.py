@@ -64,15 +64,14 @@ if cf_session is not None:
 CACHE: dict = {}
 CACHE_TTL = 300
 
-# Marker halaman challenge Cloudflare — kalau ketemu, dianggap BUKAN konten asli
+# Marker halaman challenge Cloudflare — kalau ketemu, dianggap BUKAN konten asli.
+# Hanya marker yang spesifik challenge (bukan script CF yang ada di semua halaman).
 CHALLENGE_MARKERS = [
     "Just a moment...",
     "Checking your browser",
-    "challenges.cloudflare.com",
-    "__cf_chl",
-    "cf-chl-",
     "Attention Required! | Cloudflare",
     "cf-browser-verification",
+    "cdn-cgi/challenge-platform",
 ]
 
 
@@ -111,14 +110,20 @@ def _fetch_via_browser(url: str, params: Optional[dict] = None) -> str:
             from urllib.parse import urlencode
             sep = "&" if "?" in url else "?"
             full_url = url + sep + urlencode(params)
-        page.goto(full_url, timeout=45000, wait_until="domcontentloaded")
+        page.goto(full_url, timeout=45000, wait_until="load")
         # Tunggu challenge "Just a moment..." kelar (title berubah)
         try:
             page.wait_for_function(
-                "() => !document.title.includes('Just a moment')", timeout=20000
+                "() => !document.title.includes('Just a moment') && !document.title.includes('Attention Required')",
+                timeout=25000,
             )
         except Exception:
             pass  # kalau timeout, tetap ambil content yang ada
+        # Pastikan redirect/render habis challenge kelar
+        try:
+            page.wait_for_load_state("networkidle", timeout=10000)
+        except Exception:
+            pass
         html = page.content()
         # Sync cookie cf_clearance ke session requests/curl_cffi biar request
         # berikutnya lewat tanpa render ulang
